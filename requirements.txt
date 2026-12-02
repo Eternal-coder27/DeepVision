@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+python-multipart
+scenedetect
+opencv-python
+qdrant-client
+transformers
+torch
+pillow
+sentencepiece
