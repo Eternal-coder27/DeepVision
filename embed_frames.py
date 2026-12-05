@@ -6,48 +6,61 @@ from transformers import AutoProcessor, AutoModel
 from qdrant_client import QdrantClient
 from qdrant_client.models import PointStruct
 
-def embed_and_upsert():
+def embed_and_upsert(batch_size=16):
     # 1. Connect to Qdrant
     client = QdrantClient(url="http://localhost:6333")
     collection_name = "vidseek_frames"
 
     # 2. Load SigLIP Model
-    # Using the standard base model for fast local processing
     model_id = "google/siglip-base-patch16-224"
-    print(f"Downloading and loading {model_id} (this may take a minute the first time)...")
+    print(f"Downloading and loading {model_id}...")
     
     processor = AutoProcessor.from_pretrained(model_id)
     model = AutoModel.from_pretrained(model_id)
-    model.eval() # Set to evaluation mode
+    model.eval()
 
     frames_dir = "frames"
     points = []
 
-    print("Vectorizing frames...")
-    # 3. Loop through saved images
-    for filename in os.listdir(frames_dir):
-        if filename.endswith(".jpg"):
+    # Gather all jpg files
+    filenames = [f for f in os.listdir(frames_dir) if f.endswith(".jpg")]
+    if not filenames:
+        print("\nNo frames found in the 'frames' directory.")
+        return
+
+    print(f"Vectorizing {len(filenames)} frames in batches of {batch_size}...")
+    
+    # 3. Process images in batches
+    for i in range(0, len(filenames), batch_size):
+        batch_filenames = filenames[i:i + batch_size]
+        images = []
+        filepaths = []
+        
+        for filename in batch_filenames:
             filepath = os.path.join(frames_dir, filename)
-            image = Image.open(filepath).convert("RGB")
+            filepaths.append(filepath)
+            images.append(Image.open(filepath).convert("RGB"))
+        
+        # Pass the entire batch strictly through SigLIP's vision tower
+        with torch.no_grad():
+            inputs = processor(images=images, return_tensors="pt")
             
-            # Pass image through SigLIP
-           # Pass image through SigLIP
-           # Pass image strictly through SigLIP's vision tower
-            with torch.no_grad():
-                inputs = processor(images=image, return_tensors="pt")
-                
-                # Call ONLY the vision model, bypassing the text requirements
-                outputs = model.vision_model(**inputs)
-                
-                # Extract the raw mathematical tensor
-                image_features = outputs.pooler_output
-                
-                # Normalize the vector (required for cosine similarity)
-                image_features = image_features / image_features.norm(p=2, dim=-1, keepdim=True)
-                vector = image_features[0].tolist()
+            # Call ONLY the vision model, bypassing the text requirements
+            outputs = model.vision_model(**inputs)
             
-            # 4. Format for Qdrant
+            # Extract the raw mathematical tensors for the batch
+            image_features = outputs.pooler_output
+            
+            # Normalize the vectors (required for cosine similarity)
+            image_features = image_features / image_features.norm(p=2, dim=-1, keepdim=True)
+            vectors = image_features.tolist()
+        
+        # 4. Format for Qdrant
+        for j, vector in enumerate(vectors):
             point_id = str(uuid.uuid4())
+            filename = batch_filenames[j]
+            filepath = filepaths[j]
+            
             points.append(
                 PointStruct(
                     id=point_id,
@@ -65,8 +78,6 @@ def embed_and_upsert():
     if points:
         client.upsert(collection_name=collection_name, points=points)
         print(f"\nSuccess! Upserted {len(points)} vectors to Qdrant.")
-    else:
-        print("\nNo frames found in the 'frames' directory.")
 
 if __name__ == "__main__":
     embed_and_upsert()
